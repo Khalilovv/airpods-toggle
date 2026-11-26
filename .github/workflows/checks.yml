@@ -15,14 +15,17 @@ jobs:
       - name: Versions
         run: |
           /usr/bin/python3 -c "from gi.repository import Gio, GLib; print('GLib', GLib.MAJOR_VERSION, GLib.MINOR_VERSION, 'closures2:', hasattr(Gio.DBusConnection, 'register_object_with_closures2'))"
-      - name: ShellCheck
-        run: shellcheck install.sh uninstall.sh
-      - name: Ruff
-        run: pipx run ruff check airpods-toggle tests tests/bin/pw-dump tests/bin/wpctl
-      - name: GNOME extension syntax
-        run: cp gnome-extension/*/extension.js "$RUNNER_TEMP/extension.mjs" && node --check "$RUNNER_TEMP/extension.mjs"
       - name: Tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: ShellCheck
+        if: ${{ !cancelled() }}
+        run: shellcheck install.sh uninstall.sh
+      - name: Ruff (errors only, not style)
+        if: ${{ !cancelled() }}
+        run: pipx run ruff check --select E4,E7,E9,F airpods-toggle tests tests/bin/pw-dump tests/bin/wpctl
+      - name: GNOME extension syntax
+        if: ${{ !cancelled() }}
+        run: cp gnome-extension/*/extension.js "$RUNNER_TEMP/extension.mjs" && node --check "$RUNNER_TEMP/extension.mjs"
 
   distros:
     # Debian 12 has GLib 2.74 (older still); Fedora has the newest, with register_object_with_closures2.
