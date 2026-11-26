@@ -1,0 +1,10 @@
+#!/usr/bin/python3
+# Fake wpctl for the tests: logs its arguments; "set-profile 50 N" switches the fake pw-dump's profile.
+import os
+import sys
+
+with open(os.environ["FAKE_LOG"], "a") as fh:
+    fh.write("wpctl " + " ".join(sys.argv[1:]) + "\n")
+if sys.argv[1:2] == ["set-profile"] and sys.argv[2] == "50":
+    with open(os.environ["FAKE_PW_STATE"], "w") as fh:
+        fh.write({"0": "off", "1": "a2dp-sink", "2": "headset-head-unit"}[sys.argv[3]])
