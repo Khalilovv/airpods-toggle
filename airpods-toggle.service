@@ -1,0 +1,12 @@
+[Unit]
+Description=AirPods button in the top bar (left click: connect / hand back to iPhone or Mac)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/airpods-toggle
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

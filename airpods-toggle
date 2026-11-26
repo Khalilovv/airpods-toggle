@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""airpods-toggle 1.1: a one-click AirPods button for the top bar (like a "handoff" button on Windows).
+
+  Left click, GREY icon  -> connect the AirPods to this PC; the icon turns BLUE and sound moves to them.
+  Left click, BLUE icon  -> disconnect them and hand them back to your iPhone/Mac; the icon turns GREY.
+  Right click            -> menu: status, Connect/Disconnect, "Hand back to iPhone/Mac" switch,
+                            Bluetooth Settings.
+
+"Hand back" uses BlueZ's Blocked flag: while the icon is grey, this PC refuses the AirPods' own attempts
+to reconnect here, so they stay with your Apple devices. The pairing is kept, and the next click unblocks
+them. If Bluetooth is off, a click turns it on first.
+
+Commands (for keyboard shortcuts and scripts):
+  airpods-toggle                run the button (normally started by airpods-toggle.service)
+  airpods-toggle --toggle       same as clicking the button
+  airpods-toggle --connect | --disconnect | --status
+  airpods-toggle --unblock      let the AirPods connect to this PC normally again (uninstall.sh uses it)
+Settings: ~/.config/airpods-toggle/config.ini
+"""
+import argparse
+import configparser
+import json
+import os
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+VERSION = "1.1"
+APP_ID = "airpods-toggle"
+ICONS = os.path.expanduser("~/.local/share/airpods-toggle")
+CONFIG = os.path.join(GLib.get_user_config_dir(), "airpods-toggle", "config.ini")
+CONTROL_NAME = CONTROL_IF = "local.AirPodsToggle"
+CONTROL_PATH = "/local/AirPodsToggle"
+CONNECT_TRIES = 2
+BLUEZ, DEV_IF, ADAPTER_IF = "org.bluez", "org.bluez.Device1", "org.bluez.Adapter1"
+PROPS_IF = "org.freedesktop.DBus.Properties"
+V = GLib.Variant
+
+DEFAULTS = {"release_to_apple": True, "switch_sound": True, "device": ""}
+CONFIG_TEMPLATE = """\
+# AirPods button settings. They are read again on every click.
+[airpods-toggle]
+# true = a grey icon hands the AirPods back to your iPhone/Mac: this PC refuses their reconnects.
+#        (also switchable from the button's right-click menu)
+release_to_apple = {release_to_apple}
+# true = move sound to the AirPods as soon as they connect.
+switch_sound = {switch_sound}
+# Bluetooth address of the AirPods to use, e.g. 08:5D:53:8D:36:D7. Empty = find them automatically.
+device = {device}
+"""
+
+SNI_XML = """<node><interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+  <property name="WindowId" type="i" access="read"/><property name="IconThemePath" type="s" access="read"/>
+  <property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/>
+  <property name="OverlayIconName" type="s" access="read"/><property name="AttentionIconName" type="s" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+  <method name="ProvideXdgActivationToken"><arg name="token" type="s" direction="in"/></method>
+  <signal name="NewTitle"/><signal name="NewIcon"/><signal name="NewToolTip"/>
+  <signal name="NewStatus"><arg name="status" type="s"/></signal>
+</interface></node>"""
+
+MENU_XML = """<node><interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/><property name="TextDirection" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+    <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+  <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/>
+    <arg type="a(ia{sv})" direction="out"/></method>
+  <method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+  <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/>
+    <arg type="u" direction="in"/></method>
+  <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+  <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+  <method name="AboutToShowGroup"><arg type="ai" direction="in"/><arg type="ai" direction="out"/>
+    <arg type="ai" direction="out"/></method>
+  <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
+  <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+  <signal name="ItemActivationRequested"><arg type="i"/><arg type="u"/></signal>
+</interface></node>"""
+
+CONTROL_XML = """<node><interface name="local.AirPodsToggle">
+  <method name="Toggle"/><method name="Connect"/><method name="Disconnect"/>
+  <method name="Status"><arg type="s" direction="out"/></method>
+</interface></node>"""
+
+ITEM_STATUS, ITEM_TOGGLE, ITEM_RELEASE, ITEM_SETTINGS = 1, 3, 5, 6
+
+
+def later(ms, fn, *args):
+    GLib.timeout_add(ms, lambda: (fn(*args), False)[1])
+
+
+def load_config(write_default=True):
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(CONFIG)
+    except configparser.Error:
+        pass
+
+    def flag(key):
+        try:
+            return cp.getboolean("airpods-toggle", key, fallback=DEFAULTS[key])
+        except ValueError:
+            return DEFAULTS[key]
+
+    cfg = {"release_to_apple": flag("release_to_apple"), "switch_sound": flag("switch_sound"),
+           "device": cp.get("airpods-toggle", "device", fallback="").strip().upper()}
+    if write_default and not os.path.exists(CONFIG):
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG + ".tmp", "w") as fh:
+        fh.write(CONFIG_TEMPLATE.format(release_to_apple=str(cfg["release_to_apple"]).lower(),
+                                        switch_sound=str(cfg["switch_sound"]).lower(), device=cfg["device"]))
+    os.replace(CONFIG + ".tmp", CONFIG)
+
+
+def find_airpods(sysbus, address=""):
+    """Return (D-Bus path, properties) of the paired AirPods, or None."""
+    try:
+        objects = sysbus.call_sync(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None,
+                                   GLib.VariantType("(a{oa{sa{sv}}})"), Gio.DBusCallFlags.NONE, 5000,
+                                   None).unpack()[0]
+    except GLib.Error:
+        return None
+    best = None
+    for path, ifaces in objects.items():
+        d = ifaces.get(DEV_IF)
+        if not d or not d.get("Paired"):
+            continue
+        if address:
+            if str(d.get("Address", "")).upper() == address:
+                return path, d
+            continue
+        name = (d.get("Alias") or d.get("Name") or "").lower()
+        apple = str(d.get("Modalias", "")).lower().startswith("bluetooth:v004c")
+        if "airpods" in name or (apple and str(d.get("Icon", "")).startswith("audio-head")):
+            if best is None or d.get("Connected"):
+                best = (path, d)
+    return best
+
+
+class AirPodsButton:
+    def __init__(self, bus):
+        self.bus = bus
+        self.sys = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        self.cfg = load_config()
+        self.dev = self.addr = self.adapter = None
+        self.name = "AirPods"
+        self.connected = self.blocked = self.busy = False
+        self.powered = True
+        self.token = ""
+        self.revision, self.shown = 1, None
+        self.sni_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+
+        # No get/set_property handlers: GDBus then routes Properties calls to the method handlers.
+        def iface(xml):
+            return Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0]
+        bus.register_object_with_closures2("/StatusNotifierItem", iface(SNI_XML), self.on_sni_call, None, None)
+        bus.register_object_with_closures2("/MenuBar", iface(MENU_XML), self.on_menu_call, None, None)
+        bus.register_object_with_closures2(CONTROL_PATH, iface(CONTROL_XML), self.on_control_call, None, None)
+        Gio.bus_own_name_on_connection(bus, self.sni_name, Gio.BusNameOwnerFlags.NONE, None, None)
+        Gio.bus_watch_name_on_connection(bus, "org.kde.StatusNotifierWatcher", Gio.BusNameWatcherFlags.NONE,
+                                         self.on_watcher, None)
+
+        self.sys.signal_subscribe(BLUEZ, PROPS_IF, "PropertiesChanged", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_bluez_props)
+        self.sys.signal_subscribe(BLUEZ, "org.freedesktop.DBus.ObjectManager", None, "/", None,
+                                  Gio.DBusSignalFlags.NONE, lambda *a: self.find_device())
+        Gio.bus_watch_name_on_connection(self.sys, BLUEZ, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *a: self.find_device(), lambda *a: self.find_device())
+        self.find_device()
+
+    # ---------- state and what the button shows ----------
+    def state(self):
+        if self.busy:
+            return "busy"
+        if not self.dev:
+            return "not-paired"
+        if self.connected:
+            return "connected"
+        if not self.powered:
+            return "bluetooth-off"
+        return "handed-back" if self.blocked else "disconnected"
+
+    def look(self):
+        n, release = self.name, self.cfg["release_to_apple"]
+        return {
+            "busy": ("busy", f"{n}: one moment…", "Working…"),
+            "not-paired": ("off", "AirPods not paired", "Click to open Bluetooth Settings and pair them"),
+            "connected": ("on", f"{n}: connected to this PC",
+                          "Click to disconnect" + (" and hand them back to your iPhone/Mac" if release else "")),
+            "bluetooth-off": ("off", "Bluetooth is off", f"Click to turn Bluetooth on and connect your {n}"),
+            "handed-back": ("off", f"{n}: with your iPhone/Mac", "Click to bring them to this PC"),
+            "disconnected": ("off", f"{n}: not connected", "Click to connect them to this PC"),
+        }[self.state()]
+
+    def sni_props(self):
+        icon, title, tip = self.look()
+        return {
+            "Category": V("s", "Hardware"), "Id": V("s", APP_ID), "Title": V("s", title),
+            "Status": V("s", "Active"), "WindowId": V("i", 0), "IconThemePath": V("s", ""),
+            "IconName": V("s", f"{ICONS}/airpods-{icon}.svg"), "IconPixmap": V("a(iiay)", []),
+            "OverlayIconName": V("s", ""), "AttentionIconName": V("s", ""),
+            "ToolTip": V("(sa(iiay)ss)", ("", [], title, tip)),
+            "ItemIsMenu": V("b", False), "Menu": V("o", "/MenuBar"),
+        }
+
+    def menu_items(self):
+        title = self.look()[1]
+        if not self.dev:
+            action = "Pair AirPods…"
+        else:
+            action = f"Disconnect {self.name}" if self.connected else f"Connect {self.name}"
+        return {
+            ITEM_STATUS: {"label": V("s", title), "enabled": V("b", False)},
+            2: {"type": V("s", "separator")},
+            ITEM_TOGGLE: {"label": V("s", action), "enabled": V("b", not self.busy)},
+            4: {"type": V("s", "separator")},
+            ITEM_RELEASE: {"label": V("s", "Hand back to iPhone/Mac when disconnected"),
+                           "toggle-type": V("s", "checkmark"),
+                           "toggle-state": V("i", int(self.cfg["release_to_apple"]))},
+            ITEM_SETTINGS: {"label": V("s", "Bluetooth Settings…")},
+        }
+
+    def refresh(self, force=False):
+        look = self.look()
+        if look == self.shown and not force:
+            return
+        icon_changed = self.shown is None or look[0] != self.shown[0]
+        self.shown, self.revision = look, self.revision + 1
+        for signal in (["NewIcon"] if icon_changed else []) + ["NewTitle", "NewToolTip"]:
+            self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", signal, None)
+        self.bus.emit_signal(None, "/MenuBar", "com.canonical.dbusmenu", "LayoutUpdated",
+                             V("(ui)", (self.revision, 0)))
+
+    def reload_config(self):
+        cfg = load_config()
+        changed, new_device = cfg != self.cfg, cfg["device"] != self.cfg["device"]
+        self.cfg = cfg
+        if new_device:
+            self.find_device()
+        if changed:
+            self.refresh(force=True)
+        return changed
+
+    # ---------- D-Bus: tray item, its menu, and the command interface ----------
+    def on_watcher(self, conn, name, owner):
+        conn.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+                  "RegisterStatusNotifierItem", V("(s)", (self.sni_name,)), None,
+                  Gio.DBusCallFlags.NONE, -1, None, None)
+
+    @staticmethod
+    def answer_props(props, method, params, inv):
+        if method == "Get":
+            name = params.unpack()[1]
+            if name in props:
+                inv.return_value(V("(v)", (props[name],)))
+            else:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownProperty", name)
+        elif method == "GetAll":
+            inv.return_value(V("(a{sv})", (props,)))
+        else:
+            inv.return_dbus_error("org.freedesktop.DBus.Error.PropertyReadOnly", "read-only")
+
+    def on_sni_call(self, conn, sender, path, iface, method, params, inv):
+        if iface == PROPS_IF:
+            return self.answer_props(self.sni_props(), method, params, inv)
+        if method == "ProvideXdgActivationToken":
+            self.token = params.unpack()[0]
+        elif method in ("Activate", "SecondaryActivate"):
+            GLib.idle_add(lambda: (self.toggle(), False)[1])
+        inv.return_value(None)
+
+    def on_menu_call(self, conn, sender, path, iface, method, params, inv):
+        if iface == PROPS_IF:
+            props = {"Version": V("u", 3), "TextDirection": V("s", "ltr"),
+                     "Status": V("s", "normal"), "IconThemePath": V("as", [])}
+            return self.answer_props(props, method, params, inv)
+        items = self.menu_items()
+        if method == "GetLayout":
+            parent = params.unpack()[0]
+            if parent in items:
+                layout = (parent, items[parent], [])
+            else:
+                kids = [V("(ia{sv}av)", (i, p, [])) for i, p in items.items()]
+                layout = (0, {"children-display": V("s", "submenu")}, kids)
+            inv.return_value(V("(u(ia{sv}av))", (self.revision, layout)))
+        elif method == "GetGroupProperties":
+            ids = params.unpack()[0] or list(items)
+            inv.return_value(V("(a(ia{sv}))", ([(i, items[i]) for i in ids if i in items],)))
+        elif method == "GetProperty":
+            item, name = params.unpack()
+            value = items.get(item, {}).get(name)
+            if value is None:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "no such property")
+            else:
+                inv.return_value(V("(v)", (value,)))
+        elif method in ("Event", "EventGroup"):
+            events = [params.unpack()] if method == "Event" else params.unpack()[0]
+            for item, event, _data, _ts in events:
+                if event == "clicked":
+                    GLib.idle_add(lambda i=item: (self.menu_clicked(i), False)[1])
+            inv.return_value(None if method == "Event" else V("(ai)", ([],)))
+        elif method == "AboutToShow":
+            inv.return_value(V("(b)", (self.reload_config(),)))
+        elif method == "AboutToShowGroup":
+            inv.return_value(V("(aiai)", ([], [])))
+        else:
+            inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def on_control_call(self, conn, sender, path, iface, method, params, inv):
+        if method == "Status":
+            return inv.return_value(V("(s)", (self.state(),)))
+        if method == "Toggle":
+            GLib.idle_add(lambda: (self.toggle(), False)[1])
+        elif method == "Connect" and not self.connected:
+            GLib.idle_add(lambda: (self.toggle(), False)[1])
+        elif method == "Disconnect" and self.connected:
+            GLib.idle_add(lambda: (self.toggle(), False)[1])
+        inv.return_value(None)
+
+    def menu_clicked(self, item):
+        if item == ITEM_TOGGLE:
+            self.toggle()
+        elif item == ITEM_RELEASE:
+            self.set_release(not self.cfg["release_to_apple"])
+        elif item == ITEM_SETTINGS:
+            self.open_settings()
+
+    # ---------- Bluetooth ----------
+    def find_device(self):
+        found = find_airpods(self.sys, self.cfg["device"])
+        if found:
+            self.dev, d = found
+            self.addr, self.adapter = d.get("Address"), d.get("Adapter")
+            self.name = d.get("Alias") or d.get("Name") or "AirPods"
+            self.connected, self.blocked = bool(d.get("Connected")), bool(d.get("Blocked"))
+            self.powered = self.adapter_powered()
+        else:
+            self.dev = self.addr = self.adapter = None
+            self.connected = self.blocked = False
+        self.refresh()
+
+    def on_bluez_props(self, conn, sender, path, iface, signal, params):
+        changed_iface, changed, _ = params.unpack()
+        if changed_iface == DEV_IF and path == self.dev:
+            self.connected = bool(changed.get("Connected", self.connected))
+            self.blocked = bool(changed.get("Blocked", self.blocked))
+            self.name = changed.get("Alias", self.name)
+            self.refresh()
+        elif changed_iface == ADAPTER_IF and path == self.adapter and "Powered" in changed:
+            self.powered = bool(changed["Powered"])
+            self.refresh()
+
+    def call(self, path, iface, method, args, done, timeout=30000):
+        def finish(conn, res):
+            try:
+                conn.call_finish(res)
+                done(None)
+            except GLib.Error as e:
+                done(e)
+        self.sys.call(BLUEZ, path, iface, method, args, None, Gio.DBusCallFlags.NONE, timeout, None, finish)
+
+    def set_prop(self, path, iface, name, value, done):
+        self.call(path, PROPS_IF, "Set", V("(ssv)", (iface, name, value)), done, 5000)
+
+    def adapter_powered(self):
+        if not self.adapter:
+            return False
+        try:
+            return self.sys.call_sync(BLUEZ, self.adapter, PROPS_IF, "Get", V("(ss)", (ADAPTER_IF, "Powered")),
+                                      GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        except GLib.Error:
+            return False
+
+    def bluetooth_on(self, done):
+        """Turn Bluetooth on if needed (like the switch in GNOME's top-right menu), then call done(ok)."""
+        if self.adapter_powered():
+            return done(True)
+        # GNOME keeps Bluetooth off through "airplane mode for Bluetooth": switch that off first.
+        self.bus.call("org.gnome.SettingsDaemon.Rfkill", "/org/gnome/SettingsDaemon/Rfkill", PROPS_IF, "Set",
+                      V("(ssv)", ("org.gnome.SettingsDaemon.Rfkill", "BluetoothAirplaneMode", V("b", False))),
+                      None, Gio.DBusCallFlags.NONE, 3000, None, None)
+
+        def wait(n):
+            if self.adapter_powered():
+                return later(800, done, True)          # give the adapter a moment to settle
+            if n == 4 and self.adapter:                 # after ~1 s also ask BlueZ directly
+                self.set_prop(self.adapter, ADAPTER_IF, "Powered", V("b", True), lambda e: None)
+            if n >= 30:
+                return done(False)
+            later(250, wait, n + 1)
+        wait(0)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        self.refresh()
+
+    def toggle(self):
+        if self.busy:
+            return
+        self.reload_config()
+        if not self.dev:
+            self.open_settings()
+        elif self.connected:
+            self.disconnect()
+        else:
+            self.connect()
+
+    def connect(self):
+        self.set_busy(True)
+        unblocked = []
+
+        def failed(title, body):
+            if unblocked and self.cfg["release_to_apple"]:
+                self.set_prop(self.dev, DEV_IF, "Blocked", V("b", True), lambda e: None)
+            self.set_busy(False)
+            self.notify(title, body)
+
+        def powered(ok):
+            if not ok:
+                return failed("Bluetooth is off",
+                              "Couldn't turn Bluetooth on. Switch it on in the top-right menu, then click again.")
+            if self.blocked:
+                unblocked.append(True)
+                self.set_prop(self.dev, DEV_IF, "Blocked", V("b", False), lambda e: later(600, attempt, 1))
+            else:
+                attempt(1)
+
+        def attempt(n):
+            self.call(self.dev, DEV_IF, "Connect", None, lambda e: result(e, n))
+
+        def result(err, n):
+            if err is None or "AlreadyConnected" in err.message:
+                self.set_busy(False)
+                self.route_audio()
+            elif n < CONNECT_TRIES:
+                later(1500, attempt, n + 1)
+            else:
+                failed("Couldn't reach your AirPods",
+                       "Open the case lid next to the PC (or put them in your ears), then click again.")
+
+        self.bluetooth_on(powered)
+
+    def disconnect(self):
+        self.set_busy(True)
+
+        def done(err):
+            if self.cfg["release_to_apple"]:
+                self.set_prop(self.dev, DEV_IF, "Blocked", V("b", True), lambda e: self.set_busy(False))
+            else:
+                self.set_busy(False)
+
+        self.call(self.dev, DEV_IF, "Disconnect", None, done, 15000)
+
+    def set_release(self, on):
+        self.cfg = load_config()
+        self.cfg["release_to_apple"] = on
+        save_config(self.cfg)
+        # Apply right away while disconnected: on = hand back now, off = allow normal connections again.
+        if self.dev and not self.connected and not self.busy and self.blocked != on:
+            self.set_prop(self.dev, DEV_IF, "Blocked", V("b", on), lambda e: None)
+        self.refresh(force=True)
+
+    # ---------- sound, notifications, settings ----------
+    def find_sink(self):
+        """The AirPods' public sound output in PipeWire. Newer PipeWire (1.4+) exposes it as a loopback node
+        named bluez_output.<address> without the address property; older versions put the property on it."""
+        mac = (self.addr or "").upper()
+        if not mac:
+            return None
+        try:
+            nodes = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        forms = (mac, mac.replace(":", "_"))
+        for o in nodes:
+            p = (o.get("info") or {}).get("props") or {}
+            if o.get("type") != "PipeWire:Interface:Node" or p.get("media.class") != "Audio/Sink":
+                continue
+            name = str(p.get("node.name", "")).upper()
+            if (str(p.get("api.bluez5.address", "")).upper() == mac
+                    or (name.startswith("BLUEZ_OUTPUT.") and any(f in name for f in forms))):
+                return o["id"]
+        return None
+
+    def route_audio(self, tries=20):
+        """Once the AirPods' sound output appears, make it the default output."""
+        if not self.cfg["switch_sound"] or (not self.connected and tries < 20):
+            return
+        sink = self.find_sink()
+        if sink is not None:
+            subprocess.run(["wpctl", "set-default", str(sink)], check=False)
+        elif tries > 0:
+            later(500, self.route_audio, tries - 1)
+
+    def notify(self, title, body):
+        self.bus.call("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "Notify",
+                      V("(susssasa{sv}i)", ("AirPods", 0, "audio-headphones", title, body, [], {}, 7000)),
+                      None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def open_settings(self):
+        """Open the Bluetooth page of Settings (started by D-Bus, so it outlives this service)."""
+        platform = {"activation-token": V("s", self.token)} if self.token else {}
+        self.token = ""
+
+        def fallback(conn, res):
+            try:
+                conn.call_finish(res)
+            except GLib.Error:
+                for argv in (["gnome-control-center", "bluetooth"], ["cosmic-settings", "bluetooth"]):
+                    try:
+                        GLib.spawn_async(argv, flags=GLib.SpawnFlags.SEARCH_PATH)
+                        return
+                    except GLib.Error:
+                        continue
+
+        self.bus.call("org.gnome.Settings", "/org/gnome/Settings", "org.freedesktop.Application", "ActivateAction",
+                      V("(sava{sv})", ("launch-panel", [V("(sav)", ("bluetooth", []))], platform)),
+                      None, Gio.DBusCallFlags.NONE, 15000, None, fallback)
+
+
+# ---------- command line ----------
+def send(bus, method):
+    try:
+        reply = bus.call_sync(CONTROL_NAME, CONTROL_PATH, CONTROL_IF, method, None, None,
+                              Gio.DBusCallFlags.NO_AUTO_START, 5000, None)
+    except GLib.Error as e:
+        if "ServiceUnknown" in e.message or "NameHasNoOwner" in e.message:
+            sys.exit("The AirPods button isn't running. Start it with:  systemctl --user start airpods-toggle")
+        sys.exit(e.message)
+    if method == "Status":
+        print(reply.unpack()[0])
+
+
+def unblock():
+    sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    found = find_airpods(sysbus, load_config(write_default=False)["device"])
+    if not found:
+        return print("No paired AirPods found.")
+    path, d = found
+    name = d.get("Alias") or d.get("Name") or "AirPods"
+    if not d.get("Blocked"):
+        return print(f"{name}: already allowed to connect normally.")
+    sysbus.call_sync(BLUEZ, path, PROPS_IF, "Set", V("(ssv)", (DEV_IF, "Blocked", V("b", False))), None,
+                     Gio.DBusCallFlags.NONE, 5000, None)
+    print(f"{name}: unblocked, they can connect to this PC normally again.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="airpods-toggle", description="One-click AirPods button for the top bar.")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--toggle", action="store_true", help="same as clicking the button")
+    group.add_argument("--connect", action="store_true", help="connect the AirPods to this PC")
+    group.add_argument("--disconnect", action="store_true", help="disconnect (and hand back, if enabled)")
+    group.add_argument("--status", action="store_true", help="print the current state")
+    group.add_argument("--unblock", action="store_true", help="let the AirPods connect normally again")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = ap.parse_args()
+
+    if args.unblock:
+        return unblock()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    for command in ("toggle", "connect", "disconnect", "status"):
+        if getattr(args, command):
+            return send(bus, command.capitalize())
+
+    # Run the button; only one copy at a time (flag 4 = don't queue for the name).
+    owned = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+                          V("(su)", (CONTROL_NAME, 4)), GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1,
+                          None).unpack()[0]
+    if owned != 1:
+        print("The AirPods button is already running.", file=sys.stderr)
+        return
+    AirPodsButton(bus)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()
