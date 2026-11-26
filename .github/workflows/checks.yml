@@ -1,0 +1,53 @@
+name: checks
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu:
+    # Ubuntu 24.04 has GLib 2.80: the button must work without register_object_with_closures2 (2.84+).
+    name: Ubuntu 24.04 (GLib 2.80)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PyGObject, D-Bus and ShellCheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-gi dbus-daemon shellcheck
+      - name: Versions
+        run: |
+          /usr/bin/python3 -c "from gi.repository import Gio, GLib; print('GLib', GLib.MAJOR_VERSION, GLib.MINOR_VERSION, 'closures2:', hasattr(Gio.DBusConnection, 'register_object_with_closures2'))"
+      - name: Tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: ShellCheck
+        if: ${{ !cancelled() }}
+        run: shellcheck install.sh uninstall.sh
+      - name: Ruff (errors only, not style)
+        if: ${{ !cancelled() }}
+        run: pipx run ruff check --select E4,E7,E9,F airpods-toggle tests tests/bin/pw-dump tests/bin/wpctl
+      - name: GNOME extension syntax
+        if: ${{ !cancelled() }}
+        run: cp gnome-extension/*/extension.js "$RUNNER_TEMP/extension.mjs" && node --check "$RUNNER_TEMP/extension.mjs"
+
+  distros:
+    # Debian 12 has GLib 2.74 (older still); Fedora has the newest, with register_object_with_closures2.
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debian 12 (GLib 2.74)
+            image: debian:12
+            install: apt-get update && apt-get install -y --no-install-recommends python3-gi dbus-daemon
+          - name: Fedora (newest GLib)
+            image: fedora:latest
+            install: dnf install -y python3-gobject dbus-daemon
+    steps:
+      - name: Install PyGObject and D-Bus
+        run: ${{ matrix.install }}
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: |
+          /usr/bin/python3 -c "from gi.repository import Gio, GLib; print('GLib', GLib.MAJOR_VERSION, GLib.MINOR_VERSION, 'closures2:', hasattr(Gio.DBusConnection, 'register_object_with_closures2'))"
+      - name: Tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v

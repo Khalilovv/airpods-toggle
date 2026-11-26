@@ -1,0 +1,8 @@
+{
+  "uuid": "airpods-toggle@khalilovv.github.io",
+  "name": "AirPods Toggle",
+  "description": "One-click AirPods tile in Quick Settings: connect them to this PC, or hand them back to your iPhone/Mac. Needs the airpods-toggle service.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/Khalilovv/airpods-toggle",
+  "version": 1
+}

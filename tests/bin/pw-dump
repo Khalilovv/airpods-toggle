@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+# Fake pw-dump for the tests: the AirPods AA:BB:CC:DD:EE:01 as PipeWire 1.4 shows them, in the profile
+# named in $FAKE_PW_STATE (headset-head-unit until the fake wpctl switches it).
+import json
+import os
+
+try:
+    with open(os.environ["FAKE_PW_STATE"]) as fh:
+        profile = fh.read().strip()
+except OSError:
+    profile = "headset-head-unit"
+index = {"off": 0, "a2dp-sink": 1, "headset-head-unit": 2}[profile]
+print(json.dumps([
+    {"id": 30, "type": "PipeWire:Interface:Node",
+     "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo"}}},
+    {"id": 50, "type": "PipeWire:Interface:Device",
+     "info": {"props": {"device.api": "bluez5", "device.name": "bluez_card.AA_BB_CC_DD_EE_01",
+                        "api.bluez5.address": "AA:BB:CC:DD:EE:01", "media.class": "Audio/Device"},
+              "params": {"EnumProfile": [
+                  {"index": 0, "name": "off", "priority": 0, "available": "yes"},
+                  {"index": 1, "name": "a2dp-sink", "priority": 16, "available": "yes"},
+                  {"index": 2, "name": "headset-head-unit", "priority": 1, "available": "yes"}],
+                  "Profile": [{"index": index, "name": profile}]}}},
+    # PipeWire 1.4+: the public sink is a loopback node without the address property.
+    {"id": 60 if profile == "a2dp-sink" else 61, "type": "PipeWire:Interface:Node",
+     "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.AA_BB_CC_DD_EE_01"}}},
+]))
